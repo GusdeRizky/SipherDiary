@@ -21,6 +21,14 @@ class SessionPolicyTest {
     }
 
     @Test
+    fun decoySession_cannotExportOrBackup() {
+        // Regresi temuan review: export & backup manual sebelumnya membocorkan data asli
+        assertFalse(SessionPolicy.allows(SessionState.DecoyUnlocked, Capability.EXPORT))
+        assertFalse(SessionPolicy.allows(SessionState.DecoyUnlocked, Capability.MANUAL_BACKUP))
+        assertFalse(SessionPolicy.allows(SessionState.DecoyUnlocked, Capability.VIEW_INTRUDER_LOG))
+    }
+
+    @Test
     fun lockedSession_canOnlyFinishPendingSave() {
         Capability.entries.forEach {
             val expected = it == Capability.WRITE_ENTRIES

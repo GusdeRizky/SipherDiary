@@ -35,12 +35,14 @@ import com.example.sipherdiary.data.repository.DeviceInfo
 import com.example.sipherdiary.data.repository.DiaryEntry
 import com.example.sipherdiary.data.repository.OtpSendResult
 import com.example.sipherdiary.security.BiometricHelper
+import com.example.sipherdiary.security.Capability
 import com.example.sipherdiary.security.IntruderCamera
 import com.example.sipherdiary.security.NetCheckResult
 import com.example.sipherdiary.security.PinResult
 import com.example.sipherdiary.security.RecoveryKeyManager
 import com.example.sipherdiary.security.SecurityState
 import com.example.sipherdiary.security.SessionManager
+import com.example.sipherdiary.security.SessionPolicy
 import com.example.sipherdiary.security.SessionState
 import com.example.sipherdiary.ui.auth.LoginScreen
 import com.example.sipherdiary.ui.auth.OtpScreen
@@ -393,18 +395,20 @@ class MainActivity : FragmentActivity() {
 
             // 08b. Riwayat penyusup (dibuka pemilik dari Pusat Keamanan)
             composable("intruder_log") {
+                // Sesi samaran melihat log kosong dan tidak bisa menandai/menghapus log asli
+                val canView = SessionPolicy.allows(session, Capability.VIEW_INTRUDER_LOG)
                 val logs by container.intruderRepository.observeLogs().collectAsState(initial = emptyList())
                 DisposableEffect(Unit) {
-                    onDispose { scope.launch { container.intruderRepository.markAllSeen() } }
+                    onDispose { if (canView) scope.launch { container.intruderRepository.markAllSeen() } }
                 }
                 IntruderAlertScreen(
-                    logs = logs,
+                    logs = if (canView) logs else emptyList(),
                     lockUntilMillis = 0L,
                     loadPhoto = { container.intruderRepository.loadPhoto(it) },
                     isHistoryMode = true,
                     onBack = { nav.popBackStack() },
                     onTryAgain = {},
-                    onClearLogs = { scope.launch { container.intruderRepository.wipe() } }
+                    onClearLogs = { if (canView) scope.launch { container.intruderRepository.wipe() } }
                 )
             }
 
@@ -476,6 +480,8 @@ class MainActivity : FragmentActivity() {
 
             // 11. Backup & Pemulihan
             composable("backup") {
+                // Sesi samaran: layar tampil normal tetapi tanpa riwayat backup asli
+                val isOwner = SessionPolicy.allows(session, Capability.MANUAL_BACKUP)
                 var backups by remember { mutableStateOf<List<BackupMeta>>(emptyList()) }
                 var loading by remember { mutableStateOf(true) }
                 var restoring by remember { mutableStateOf(false) }
@@ -484,14 +490,14 @@ class MainActivity : FragmentActivity() {
                 val lastStatus by prefs.lastBackupStatusFlow.collectAsState(initial = null)
 
                 LaunchedEffect(Unit) {
-                    backups = container.backupRepository.listBackups()
+                    backups = if (isOwner) container.backupRepository.listBackups() else emptyList()
                     loading = false
                 }
                 BackupScreen(
                     backups = backups,
                     isLoading = loading,
-                    lastBackupAt = lastAt,
-                    lastStatus = lastStatus,
+                    lastBackupAt = if (isOwner) lastAt else 0L,
+                    lastStatus = if (isOwner) lastStatus else null,
                     entryCount = entries.size,
                     isDemoMode = container.backupRepository.isDemoMode,
                     isRestoring = restoring,
@@ -501,9 +507,13 @@ class MainActivity : FragmentActivity() {
                         scope.launch {
                             restoring = true
                             restoreError = null
-                            container.backupRepository.restoreLatest(code)
-                                .onSuccess { toast("$it catatan dipulihkan") }
-                                .onFailure { restoreError = it.message ?: "Pemulihan gagal" }
+                            if (!SessionPolicy.allows(SessionManager.state.value, Capability.RESTORE)) {
+                                restoreError = "Kode pemulihan salah"
+                            } else {
+                                container.backupRepository.restoreLatest(code)
+                                    .onSuccess { toast("$it catatan dipulihkan") }
+                                    .onFailure { restoreError = it.message ?: "Pemulihan gagal" }
+                            }
                             restoring = false
                         }
                     },
@@ -571,6 +581,14 @@ class MainActivity : FragmentActivity() {
                         val net = result ?: return@WifiCheckScreen
                         scope.launch {
                             backingUp = true
+                            if (!SessionPolicy.allows(SessionManager.state.value, Capability.MANUAL_BACKUP)) {
+                                // Sesi samaran: pura-pura berhasil, tidak ada yang diunggah.
+                                // Backup kosong tidak boleh dibuat karena akan menggeser backup asli (maks 5).
+                                toast("Backup berhasil: 0 catatan terenkripsi")
+                                backingUp = false
+                                nav.popBackStack()
+                                return@launch
+                            }
                             when (val r = container.backupRepository.backupNow(net.shortLabel)) {
                                 is BackupResult.Success -> {
                                     toast("Backup berhasil: ${r.entryCount} catatan terenkripsi")

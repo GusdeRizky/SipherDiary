@@ -2,9 +2,10 @@ package com.example.sipherdiary.data.repository
 
 import com.example.sipherdiary.data.local.dao.EntryDao
 import com.example.sipherdiary.data.local.entity.EntryEntity
+import com.example.sipherdiary.security.Capability
 import com.example.sipherdiary.security.CryptoManager
 import com.example.sipherdiary.security.SessionManager
-import com.example.sipherdiary.security.SessionState
+import com.example.sipherdiary.security.SessionPolicy
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -14,8 +15,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.util.UUID
-import com.example.sipherdiary.security.Capability
-import com.example.sipherdiary.security.SessionPolicy
 
 enum class MoodType(val code: Int, val label: String, val colorHex: Long) {
     SENANG(1, "Senang", 0xFF1E9E6A),
@@ -40,18 +39,20 @@ data class DiaryEntry(
 
 class EntryRepository(private val dao: EntryDao) {
 
+    private fun allowed(capability: Capability) = SessionPolicy.allows(SessionManager.state.value, capability)
+
     fun observeEntries(): Flow<List<DiaryEntry>> {
         return combine(dao.observeAll(), SessionManager.state) { entities, session ->
-            if (session == SessionState.DecoyUnlocked) {
-                emptyList() // PIN samaran menampilkan diary kosong
-            } else {
+            if (SessionPolicy.allows(session, Capability.READ_ENTRIES)) {
                 entities.mapNotNull { decryptEntity(it) }
+            } else {
+                emptyList() // terkunci / PIN samaran: tidak ada catatan yang didekripsi
             }
         }.flowOn(Dispatchers.Default)
     }
 
     suspend fun getEntryById(id: String): DiaryEntry? = withContext(Dispatchers.Default) {
-        if (SessionManager.state.value == SessionState.DecoyUnlocked) return@withContext null
+        if (!allowed(Capability.READ_ENTRIES)) return@withContext null
         dao.getById(id)?.let { decryptEntity(it) }
     }
 
@@ -62,7 +63,7 @@ class EntryRepository(private val dao: EntryDao) {
         mood: MoodType,
         date: LocalDate = LocalDate.now()
     ) = withContext(Dispatchers.Default) {
-        if (SessionManager.state.value == SessionState.DecoyUnlocked) return@withContext
+        if (!allowed(Capability.WRITE_ENTRIES)) return@withContext
 
         val now = System.currentTimeMillis()
         val existing = id?.let { dao.getById(it) }
@@ -81,22 +82,26 @@ class EntryRepository(private val dao: EntryDao) {
     }
 
     suspend fun deleteEntry(id: String) = withContext(Dispatchers.IO) {
+        if (!allowed(Capability.WRITE_ENTRIES)) return@withContext
         dao.deleteById(id)
     }
 
     suspend fun count(): Int = dao.count()
 
     /**
-     * Semua catatan dalam bentuk JSON polos (hanya di memori).
-     * Dipakai untuk backup (lalu dienkripsi ulang dengan kunci backup) dan fitur "Unduh data saya".
+     * Isi fitur "Unduh data saya" (JSON polos, hanya di memori; dienkripsi sebelum ditulis ke file).
+     * Hanya sesi pemilik yang mendapat catatan asli. Sesi samaran mendapat file berstruktur sama
+     * tetapi kosong, supaya penyamaran tidak terbongkar.
      */
-    /** "Unduh data saya": hanya sesi pemilik yang mendapat catatan asli. */
     suspend fun exportJson(): JSONObject = withContext(Dispatchers.Default) {
-            val boleh = SessionPolicy.allows(SessionManager.state.value, Capability.EXPORT)
-            toExportJson(if (boleh) dao.getAll() else emptyList())
-        }
+        toExportJson(if (allowed(Capability.EXPORT)) dao.getAll() else emptyList())
+    }
 
-    /** Khusus backup terenkripsi. Tidak bergantung sesi karena BackupWorker jalan saat terkunci. */
+    /**
+     * Salinan lengkap untuk backup terenkripsi ke cloud. Sengaja TIDAK bergantung pada sesi,
+     * karena BackupWorker berjalan di latar belakang saat aplikasi terkunci. Hasilnya hanya
+     * boleh dipakai untuk dienkripsi dengan kunci backup, tidak pernah ditampilkan atau disimpan polos.
+     */
     suspend fun snapshotForBackup(): JSONObject = withContext(Dispatchers.Default) {
         toExportJson(dao.getAll())
     }
