@@ -68,7 +68,7 @@ class BackupRepository(
             ?: return@withContext BackupResult.Failed("Salt backup tidak ditemukan")
 
         runCatching {
-            val json = entries.exportJson()
+            val json = entries.snapshotForBackup()
             val count = json.getJSONArray("entries").length()
             val blob = RecoveryKeyManager.encryptBackup(json.toString().toByteArray(Charsets.UTF_8), key, salt)
             val meta = BackupMeta(

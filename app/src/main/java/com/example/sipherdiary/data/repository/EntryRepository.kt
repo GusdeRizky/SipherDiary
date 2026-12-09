@@ -14,6 +14,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.util.UUID
+import com.example.sipherdiary.security.Capability
+import com.example.sipherdiary.security.SessionPolicy
 
 enum class MoodType(val code: Int, val label: String, val colorHex: Long) {
     SENANG(1, "Senang", 0xFF1E9E6A),
@@ -88,9 +90,20 @@ class EntryRepository(private val dao: EntryDao) {
      * Semua catatan dalam bentuk JSON polos (hanya di memori).
      * Dipakai untuk backup (lalu dienkripsi ulang dengan kunci backup) dan fitur "Unduh data saya".
      */
+    /** "Unduh data saya": hanya sesi pemilik yang mendapat catatan asli. */
     suspend fun exportJson(): JSONObject = withContext(Dispatchers.Default) {
+            val boleh = SessionPolicy.allows(SessionManager.state.value, Capability.EXPORT)
+            toExportJson(if (boleh) dao.getAll() else emptyList())
+        }
+
+    /** Khusus backup terenkripsi. Tidak bergantung sesi karena BackupWorker jalan saat terkunci. */
+    suspend fun snapshotForBackup(): JSONObject = withContext(Dispatchers.Default) {
+        toExportJson(dao.getAll())
+    }
+
+    private fun toExportJson(entities: List<EntryEntity>): JSONObject {
         val array = JSONArray()
-        dao.getAll().forEach { entity ->
+        entities.forEach { entity ->
             val entry = decryptEntity(entity) ?: return@forEach
             array.put(
                 JSONObject()
@@ -103,7 +116,7 @@ class EntryRepository(private val dao: EntryDao) {
                     .put("mood", entry.mood.code)
             )
         }
-        JSONObject()
+        return JSONObject()
             .put("app", "SipherDiary")
             .put("formatVersion", 1)
             .put("exportedAt", System.currentTimeMillis())
