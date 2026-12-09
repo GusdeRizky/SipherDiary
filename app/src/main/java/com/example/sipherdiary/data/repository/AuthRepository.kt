@@ -6,6 +6,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import com.example.sipherdiary.data.prefs.SecurePrefs
+import com.example.sipherdiary.data.remote.BackendMode
 import com.example.sipherdiary.data.remote.FirebaseGateway
 import com.example.sipherdiary.data.remote.await
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
@@ -63,15 +64,22 @@ class AuthRepository(
     private var resendToken: PhoneAuthProvider.ForceResendingToken? = null
     private var pendingPhone: String = ""
 
-    val isDemoMode: Boolean get() = !gateway.isConfigured
+    val isDemoMode: Boolean get() = gateway.mode == BackendMode.DEMO
 
-    suspend fun isSignedIn(): Boolean =
-        if (gateway.isConfigured) gateway.auth?.currentUser != null else prefs.isDemoSignedIn()
+    suspend fun isSignedIn(): Boolean = when (gateway.mode) {
+        BackendMode.FIREBASE -> gateway.auth?.currentUser != null
+        BackendMode.DEMO -> prefs.isDemoSignedIn()
+        BackendMode.MISCONFIGURED -> false
+    }
 
     // ---------------------------------------------------------------- OTP SMS
     suspend fun sendOtp(activity: Activity, phone: String, resend: Boolean = false): OtpSendResult {
         pendingPhone = phone
-        val auth = gateway.auth ?: return OtpSendResult.CodeSent   // mode demo: kode = 123456
+        val auth = gateway.auth ?: return if (isDemoMode) {
+            OtpSendResult.CodeSent   // mode demo (debug saja): kode = 123456
+        } else {
+            OtpSendResult.Failed(BackendMode.MISCONFIGURED_MESSAGE)
+        }
 
         return suspendCancellableCoroutine { cont ->
             val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
@@ -116,6 +124,7 @@ class AuthRepository(
         if (code.length != 6) return "Kode OTP harus 6 digit"
         val auth = gateway.auth
         if (auth == null) {
+            if (!isDemoMode) return BackendMode.MISCONFIGURED_MESSAGE
             if (code != DEMO_OTP) return "Kode salah. Mode demo: gunakan $DEMO_OTP"
             prefs.setDemoSignedIn(true)
             prefs.saveAccount("phone", pendingPhone, pendingPhone)
@@ -139,6 +148,7 @@ class AuthRepository(
     suspend fun signInWithGoogle(activity: Activity): String? {
         val auth = gateway.auth
         if (auth == null) {
+            if (!isDemoMode) return BackendMode.MISCONFIGURED_MESSAGE
             prefs.setDemoSignedIn(true)
             prefs.saveAccount("google", "demo@gmail.com", "Pengguna Demo")
             return null
