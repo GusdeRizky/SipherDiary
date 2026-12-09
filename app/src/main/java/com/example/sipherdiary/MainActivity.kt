@@ -590,11 +590,12 @@ class MainActivity : FragmentActivity() {
                     checking = false
                     if (forBackup && result?.allowsBackup == false) container.backupRepository.markDeferred()
                 }
+                // Android 12+: lokasi akurat (FINE) wajib diminta bersama lokasi perkiraan (COARSE)
                 val locationLauncher = rememberLauncherForActivityResult(
-                    ActivityResultContracts.RequestPermission()
-                ) { granted ->
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) { result ->
                     runKey++
-                    if (granted) scanKey++
+                    if (result[Manifest.permission.ACCESS_FINE_LOCATION] == true) scanKey++
                 }
 
                 val needsLocation = !container.networkChecker.hasLocationPermission() &&
@@ -606,7 +607,11 @@ class MainActivity : FragmentActivity() {
                     forBackup = forBackup,
                     isBackingUp = backingUp,
                     needsLocationPermission = needsLocation,
-                    onRequestLocation = { locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) },
+                    onRequestLocation = {
+                        locationLauncher.launch(
+                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        )
+                    },
                     onRecheck = { runKey++ },
                     onProceedBackup = {
                         val net = result ?: return@WifiCheckScreen
@@ -636,7 +641,9 @@ class MainActivity : FragmentActivity() {
                     scanMessage = scanMessage,
                     onScanNearby = {
                         if (container.networkChecker.hasLocationPermission()) scanKey++
-                        else locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                        else locationLauncher.launch(
+                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        )
                     }
                 )
             }

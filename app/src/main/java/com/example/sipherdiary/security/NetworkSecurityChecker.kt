@@ -159,9 +159,12 @@ class NetworkSecurityChecker(private val context: Context) {
         if (!hasLocationPermission()) return "UNKNOWN"
         @Suppress("DEPRECATION")
         val bssid = info.bssid ?: return "UNKNOWN"
-        val caps = runCatching {
+        // Izin sudah dicek di atas; tetap tangani SecurityException jika izin dicabut di tengah jalan
+        val caps = try {
             wifiManager.scanResults.firstOrNull { it.BSSID.equals(bssid, ignoreCase = true) }?.capabilities
-        }.getOrNull() ?: return "UNKNOWN"
+        } catch (e: SecurityException) {
+            null
+        } ?: return "UNKNOWN"
         return when {
             "SAE" in caps || "WPA3" in caps -> "WPA3"
             "RSN" in caps || "WPA2" in caps -> "WPA2"
@@ -192,7 +195,11 @@ class NetworkSecurityChecker(private val context: Context) {
         delay(3000)
 
         val connectedBssid = runCatching { wifiManager.connectionInfo?.bssid }.getOrNull()
-        val results = runCatching { wifiManager.scanResults }.getOrNull().orEmpty()
+        val results = try {
+            wifiManager.scanResults.orEmpty()
+        } catch (e: SecurityException) {
+            emptyList()
+        }
 
         val networks = results
             .map { r ->
