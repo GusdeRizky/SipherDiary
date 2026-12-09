@@ -624,7 +624,12 @@ class MainActivity : FragmentActivity() {
         val intruderPhoto by prefs.intruderPhotoFlow.collectAsState(initial = true)
         val autoLock by prefs.autoLockFlow.collectAsState(initial = 1)
         val lastBackupAt by prefs.lastBackupAtFlow.collectAsState(initial = 0L)
-        val unseen by container.database.intruderDao().observeUnseenCount().collectAsState(initial = 0)
+        val unseenReal by container.database.intruderDao().observeUnseenCount().collectAsState(initial = 0)
+        val session by SessionManager.state.collectAsState()
+        val isOwner = SessionPolicy.allows(session, Capability.CHANGE_SECURITY_SETTINGS)
+        val unseen = if (isOwner) unseenReal else 0
+        /** Sesi samaran tidak boleh mematikan kontrol keamanan milik pemilik. */
+        fun ownerOnly(action: () -> Unit) { if (isOwner) action() }
         var hasRecovery by remember { mutableStateOf(false) }
         var cameraGranted by remember { mutableStateOf(IntruderCamera.hasPermission(this)) }
         LaunchedEffect(Unit) { hasRecovery = prefs.hasRecoveryKey() }
@@ -665,17 +670,21 @@ class MainActivity : FragmentActivity() {
             unseenIntruders = unseen,
             lastBackupText = lastBackupText,
             onBiometricChange = { enable ->
-                if (enable) {
-                    // Konfirmasi dengan sidik jari sebelum diaktifkan
-                    BiometricHelper.showPrompt(this, onSuccess = { scope.launch { prefs.setBiometricEnabled(true) } })
-                } else scope.launch { prefs.setBiometricEnabled(false) }
+                ownerOnly {
+                    if (enable) {
+                        // Konfirmasi dengan sidik jari sebelum diaktifkan
+                        BiometricHelper.showPrompt(this, onSuccess = { scope.launch { prefs.setBiometricEnabled(true) } })
+                    } else scope.launch { prefs.setBiometricEnabled(false) }
+                }
             },
-            onAntiScreenshotChange = { scope.launch { prefs.setAntiScreenshot(it) } },
+            onAntiScreenshotChange = { ownerOnly { scope.launch { prefs.setAntiScreenshot(it) } } },
             onIntruderPhotoChange = { enable ->
-                if (enable && !cameraGranted) cameraLauncher.launch(Manifest.permission.CAMERA)
-                else scope.launch { prefs.setIntruderPhoto(enable) }
+                ownerOnly {
+                    if (enable && !cameraGranted) cameraLauncher.launch(Manifest.permission.CAMERA)
+                    else scope.launch { prefs.setIntruderPhoto(enable) }
+                }
             },
-            onAutoLockChange = { scope.launch { prefs.setAutoLockMinutes(it) } },
+            onAutoLockChange = { ownerOnly { scope.launch { prefs.setAutoLockMinutes(it) } } },
             onOpenBackup = { nav.navigate("backup") },
             onOpenWifiCheck = { nav.navigate("wifi_check/false") },
             onOpenIntruderLog = { nav.navigate("intruder_log") },
@@ -721,6 +730,11 @@ class MainActivity : FragmentActivity() {
             onChangePin = { old, new ->
                 scope.launch {
                     pinError = null
+                    if (!SessionPolicy.allows(SessionManager.state.value, Capability.CHANGE_SECURITY_SETTINGS)) {
+                        pinError = "" // sesi samaran: tampak berhasil, PIN asli tidak berubah
+                        toast("PIN berhasil diganti")
+                        return@launch
+                    }
                     when (val r = container.pinManager.verify(old)) {
                         PinResult.Ok -> {
                             if (container.pinManager.isWeakPin(new)) {
@@ -759,7 +773,9 @@ class MainActivity : FragmentActivity() {
             onDeleteAccount = { pin ->
                 scope.launch {
                     pinError = null
-                    if (container.pinManager.verify(pin) != PinResult.Ok) {
+                    if (!SessionPolicy.allows(SessionManager.state.value, Capability.CHANGE_SECURITY_SETTINGS) ||
+                        container.pinManager.verify(pin) != PinResult.Ok
+                    ) {
                         pinError = "PIN salah"
                         return@launch
                     }
