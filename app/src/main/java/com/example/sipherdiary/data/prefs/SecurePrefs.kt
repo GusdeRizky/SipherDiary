@@ -5,6 +5,8 @@ import android.util.Base64
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.sipherdiary.security.CryptoManager
+import com.example.sipherdiary.security.LockState
+import com.example.sipherdiary.security.PinStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -12,7 +14,7 @@ import java.util.UUID
 
 private val Context.dataStore by preferencesDataStore(name = "sipher_secure_prefs")
 
-class SecurePrefs(private val context: Context) {
+class SecurePrefs(private val context: Context) : PinStore {
 
     companion object {
         private val KEY_CONSENT_VERSION = stringPreferencesKey("consent_version")
@@ -20,7 +22,8 @@ class SecurePrefs(private val context: Context) {
         private val KEY_PIN_HASH_ENC = stringPreferencesKey("pin_hash_enc")
         private val KEY_DECOY_HASH_ENC = stringPreferencesKey("decoy_hash_enc")
         private val KEY_FAILED_ATTEMPTS_ENC = stringPreferencesKey("failed_attempts_enc")
-        private val KEY_LOCK_UNTIL_ENC = stringPreferencesKey("lock_until_enc")
+        private val KEY_LOCK_UNTIL_ENC_LEGACY = stringPreferencesKey("lock_until_enc") // jam dinding, tidak dipakai lagi
+        private val KEY_LOCK_STATE_ENC = stringPreferencesKey("lock_state_enc")
         private val KEY_BIOMETRIC_ENABLED = booleanPreferencesKey("biometric_enabled")
         private val KEY_ANTI_SCREENSHOT = booleanPreferencesKey("anti_screenshot")
         private val KEY_INTRUDER_PHOTO = booleanPreferencesKey("intruder_photo")
@@ -65,37 +68,45 @@ class SecurePrefs(private val context: Context) {
         context.dataStore.data.map { it[KEY_CONSENT_VERSION] }.first()
 
     // --- PIN & PIN Samaran (Terenkripsi) ---
-    suspend fun setPinHash(hash: String) {
+    override suspend fun setPinHash(hash: String) {
         context.dataStore.edit { it[KEY_PIN_HASH_ENC] = encryptText(hash) }
     }
 
-    suspend fun getPinHash(): String? =
+    override suspend fun getPinHash(): String? =
         decryptText(context.dataStore.data.map { it[KEY_PIN_HASH_ENC] }.first())
 
-    suspend fun setDecoyHash(hash: String?) {
+    override suspend fun setDecoyHash(hash: String?) {
         context.dataStore.edit { prefs ->
             if (hash == null) prefs.remove(KEY_DECOY_HASH_ENC)
             else prefs[KEY_DECOY_HASH_ENC] = encryptText(hash)
         }
     }
 
-    suspend fun getDecoyHash(): String? =
+    override suspend fun getDecoyHash(): String? =
         decryptText(context.dataStore.data.map { it[KEY_DECOY_HASH_ENC] }.first())
 
-    // --- Percobaan Gagal & Waktu Lockout (Terenkripsi) ---
-    suspend fun setFailedAttempts(count: Int) {
+    // --- Percobaan Gagal & Status Lockout (Terenkripsi) ---
+    override suspend fun setFailedAttempts(count: Int) {
         context.dataStore.edit { it[KEY_FAILED_ATTEMPTS_ENC] = encryptText(count.toString()) }
     }
 
-    suspend fun getFailedAttempts(): Int =
+    override suspend fun getFailedAttempts(): Int =
         decryptText(context.dataStore.data.map { it[KEY_FAILED_ATTEMPTS_ENC] }.first())?.toIntOrNull() ?: 0
 
-    suspend fun setLockUntil(timestampMillis: Long) {
-        context.dataStore.edit { it[KEY_LOCK_UNTIL_ENC] = encryptText(timestampMillis.toString()) }
+    /** Disimpan sebagai "lockedAtElapsed;durationMs;lockoutCount" lalu dienkripsi Keystore. */
+    override suspend fun setLockState(state: LockState) {
+        context.dataStore.edit {
+            it[KEY_LOCK_STATE_ENC] = encryptText("${state.lockedAtElapsed};${state.durationMs};${state.lockoutCount}")
+            it.remove(KEY_LOCK_UNTIL_ENC_LEGACY)
+        }
     }
 
-    suspend fun getLockUntil(): Long =
-        decryptText(context.dataStore.data.map { it[KEY_LOCK_UNTIL_ENC] }.first())?.toLongOrNull() ?: 0L
+    override suspend fun getLockState(): LockState {
+        val parts = decryptText(context.dataStore.data.map { it[KEY_LOCK_STATE_ENC] }.first())
+            ?.split(";")?.mapNotNull { it.toLongOrNull() }
+        if (parts == null || parts.size != 3) return LockState()
+        return LockState(lockedAtElapsed = parts[0], durationMs = parts[1], lockoutCount = parts[2].toInt())
+    }
 
     // --- Pengaturan Keamanan ---
     suspend fun setBiometricEnabled(enabled: Boolean) {

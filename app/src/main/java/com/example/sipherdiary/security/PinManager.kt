@@ -1,7 +1,7 @@
 package com.example.sipherdiary.security
 
+import android.os.SystemClock
 import at.favre.lib.crypto.bcrypt.BCrypt
-import com.example.sipherdiary.data.prefs.SecurePrefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -10,10 +10,22 @@ sealed class PinResult {
     data object Decoy : PinResult()
     data class Wrong(val remainingAttempts: Int) : PinResult()
     data object Intruder : PinResult()
-    data class LockedOut(val lockUntilMillis: Long) : PinResult()
+    /** Masih terkunci. [remainingMillis] = sisa waktu kunci (jam monotonic). */
+    data class LockedOut(val remainingMillis: Long) : PinResult()
 }
 
-class PinManager(private val prefs: SecurePrefs) {
+/**
+ * Verifikasi PIN + penguncian bertahap.
+ *
+ * @param store  penyimpanan hash & status kunci (SecurePrefs di aplikasi, palsu di unit test)
+ * @param clock  jam monotonic; default SystemClock.elapsedRealtime() (tidak terpengaruh ubah jam HP)
+ * @param bcryptCost  cost bcrypt; 12 di aplikasi, boleh lebih kecil di unit test agar cepat
+ */
+class PinManager(
+    private val store: PinStore,
+    private val clock: MonotonicClock = MonotonicClock { SystemClock.elapsedRealtime() },
+    private val bcryptCost: Int = 12
+) {
 
     fun isWeakPin(pin: String): Boolean {
         if (pin.length != 6 || !pin.all { it.isDigit() }) return true
@@ -25,55 +37,75 @@ class PinManager(private val prefs: SecurePrefs) {
         return ascending.contains(pin) || descending.contains(pin)
     }
 
-    suspend fun setPin(pin: String) = withContext(Dispatchers.Default) {
-        val hash = BCrypt.withDefaults().hashToString(12, pin.toCharArray())
-        prefs.setPinHash(hash)
-        prefs.setFailedAttempts(0)
-        prefs.setLockUntil(0L)
+    suspend fun setPin(pin: String): Unit = withContext(Dispatchers.Default) {
+        store.setPinHash(hash(pin))
+        store.setFailedAttempts(0)
+        store.setLockState(LockState())
     }
 
-    suspend fun setDecoyPin(pin: String?) = withContext(Dispatchers.Default) {
-        if (pin.isNullOrBlank()) {
-            prefs.setDecoyHash(null)
-        } else {
-            val hash = BCrypt.withDefaults().hashToString(12, pin.toCharArray())
-            prefs.setDecoyHash(hash)
-        }
+    suspend fun setDecoyPin(pin: String?): Unit = withContext(Dispatchers.Default) {
+        store.setDecoyHash(if (pin.isNullOrBlank()) null else hash(pin))
     }
 
-    suspend fun hasPin(): Boolean = !prefs.getPinHash().isNullOrBlank()
+    suspend fun hasPin(): Boolean = !store.getPinHash().isNullOrBlank()
+
+    /** Sisa waktu kunci dalam milidetik (0 = tidak terkunci). Dipakai layar hitung mundur. */
+    suspend fun lockRemainingMillis(): Long = withContext(Dispatchers.Default) { currentLockRemaining() }
 
     suspend fun verify(pin: String): PinResult = withContext(Dispatchers.Default) {
-        val now = System.currentTimeMillis()
-        val lockUntil = prefs.getLockUntil()
-        if (now < lockUntil) {
-            return@withContext PinResult.LockedOut(lockUntil)
+        val remaining = currentLockRemaining()
+        if (remaining > 0) {
+            // Percobaan saat terkunci tidak dicek sama sekali (tidak membocorkan benar/salah)
+            return@withContext PinResult.LockedOut(remaining)
         }
 
-        val storedHash = prefs.getPinHash() ?: return@withContext PinResult.Wrong(3)
-        if (BCrypt.verifyer().verify(pin.toCharArray(), storedHash).verified) {
-            prefs.setFailedAttempts(0)
-            prefs.setLockUntil(0L)
+        val storedHash = store.getPinHash() ?: return@withContext PinResult.Wrong(LockoutPolicy.MAX_ATTEMPTS)
+        if (matches(pin, storedHash)) {
+            resetAfterSuccess()
             return@withContext PinResult.Ok
         }
 
-        val decoyHash = prefs.getDecoyHash()
-        if (!decoyHash.isNullOrBlank() &&
-            BCrypt.verifyer().verify(pin.toCharArray(), decoyHash).verified
-        ) {
-            prefs.setFailedAttempts(0)
-            prefs.setLockUntil(0L)
+        val decoyHash = store.getDecoyHash()
+        if (!decoyHash.isNullOrBlank() && matches(pin, decoyHash)) {
+            resetAfterSuccess()
             return@withContext PinResult.Decoy
         }
 
-        val failed = prefs.getFailedAttempts() + 1
-        prefs.setFailedAttempts(failed)
-
-        return@withContext if (failed >= 3) {
-            prefs.setLockUntil(now + 5 * 60_000L) // Kunci 5 menit
+        val failed = store.getFailedAttempts() + 1
+        if (failed >= LockoutPolicy.MAX_ATTEMPTS) {
+            val lockoutNumber = store.getLockState().lockoutCount + 1
+            store.setFailedAttempts(0)
+            store.setLockState(
+                LockState(
+                    lockedAtElapsed = clock.nowMillis(),
+                    durationMs = LockoutPolicy.durationFor(lockoutNumber),
+                    lockoutCount = lockoutNumber
+                )
+            )
             PinResult.Intruder
         } else {
-            PinResult.Wrong(3 - failed)
+            store.setFailedAttempts(failed)
+            PinResult.Wrong(LockoutPolicy.MAX_ATTEMPTS - failed)
         }
     }
+
+    private suspend fun currentLockRemaining(): Long {
+        val lock = store.getLockState()
+        if (lock.durationMs <= 0) return 0
+        val now = clock.nowMillis()
+        if (now < lock.lockedAtElapsed) {
+            // HP reboot: jangkar ulang ke waktu sekarang supaya kunci tetap berakhir nanti
+            store.setLockState(lock.copy(lockedAtElapsed = now))
+        }
+        return LockoutPolicy.remaining(lock.lockedAtElapsed, lock.durationMs, now)
+    }
+
+    private suspend fun resetAfterSuccess() {
+        store.setFailedAttempts(0)
+        store.setLockState(LockState())
+    }
+
+    private fun hash(pin: String): String = BCrypt.withDefaults().hashToString(bcryptCost, pin.toCharArray())
+
+    private fun matches(pin: String, hash: String): Boolean = BCrypt.verifyer().verify(pin.toCharArray(), hash).verified
 }

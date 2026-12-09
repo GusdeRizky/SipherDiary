@@ -381,7 +381,7 @@ class MainActivity : FragmentActivity() {
             composable("intruder_alert") {
                 val logs by container.intruderRepository.observeLogs().collectAsState(initial = emptyList())
                 var lockUntil by remember { mutableLongStateOf(0L) }
-                LaunchedEffect(Unit) { lockUntil = prefs.getLockUntil() }
+                LaunchedEffect(Unit) { lockUntil = System.currentTimeMillis() + container.pinManager.lockRemainingMillis() }
                 IntruderAlertScreen(
                     logs = logs,
                     lockUntilMillis = lockUntil,
