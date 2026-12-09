@@ -1,5 +1,7 @@
 package com.example.sipherdiary.security
 
+import java.util.Locale
+
 /**
  * Aturan penguncian setelah PIN salah (requirement AU6 / TC-08).
  *
@@ -26,6 +28,15 @@ object LockoutPolicy {
         if (durationMs <= 0) return 0
         if (nowElapsed < lockedAtElapsed) return durationMs
         return (lockedAtElapsed + durationMs - nowElapsed).coerceAtLeast(0)
+    }
+
+    /** Teks hitung mundur: "04:59" di bawah 1 jam, "23:59:59" untuk kunci panjang. Dibulatkan ke atas. */
+    fun formatRemaining(remainingMs: Long): String {
+        val totalSec = (remainingMs.coerceAtLeast(0) + 999) / 1000
+        val h = totalSec / 3600
+        val m = (totalSec % 3600) / 60
+        val s = totalSec % 60
+        return if (h > 0) "%02d:%02d:%02d".format(Locale.ROOT, h, m, s) else "%02d:%02d".format(Locale.ROOT, m, s)
     }
 }
 

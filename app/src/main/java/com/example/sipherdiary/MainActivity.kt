@@ -62,6 +62,7 @@ import com.example.sipherdiary.ui.setup.CreatePinScreen
 import com.example.sipherdiary.ui.theme.SipherColor
 import com.example.sipherdiary.ui.theme.SipherDiaryTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -378,13 +379,18 @@ class MainActivity : FragmentActivity() {
             }
 
             // 08. Peringatan Penyusup (setelah PIN salah 3×)
+            // Sesi masih terkunci: riwayat & foto penyusup TIDAK dimuat sama sekali.
             composable("intruder_alert") {
-                val logs by container.intruderRepository.observeLogs().collectAsState(initial = emptyList())
-                var lockUntil by remember { mutableLongStateOf(0L) }
-                LaunchedEffect(Unit) { lockUntil = System.currentTimeMillis() + container.pinManager.lockRemainingMillis() }
+                var lockRemaining by remember { mutableLongStateOf(0L) }
+                var photoTaken by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    lockRemaining = container.pinManager.lockRemainingMillis()
+                    photoTaken = container.intruderRepository.observeLogs().first().firstOrNull()?.photoPath != null
+                }
                 IntruderAlertScreen(
-                    logs = logs,
-                    lockUntilMillis = lockUntil,
+                    logs = emptyList(),
+                    lockRemainingMillis = lockRemaining,
+                    photoTaken = photoTaken,
                     loadPhoto = { container.intruderRepository.loadPhoto(it) },
                     isHistoryMode = false,
                     onBack = { nav.popBackStack() },
@@ -403,7 +409,8 @@ class MainActivity : FragmentActivity() {
                 }
                 IntruderAlertScreen(
                     logs = if (canView) logs else emptyList(),
-                    lockUntilMillis = 0L,
+                    lockRemainingMillis = 0L,
+                    photoTaken = false,
                     loadPhoto = { container.intruderRepository.loadPhoto(it) },
                     isHistoryMode = true,
                     onBack = { nav.popBackStack() },

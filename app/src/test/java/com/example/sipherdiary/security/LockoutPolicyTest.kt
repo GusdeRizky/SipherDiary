@@ -32,6 +32,17 @@ class LockoutPolicyTest {
     }
 
     @Test
+    fun countdownText_roundsUp_andShowsHoursForLongLocks() {
+        assertEquals("05:00", LockoutPolicy.formatRemaining(5 * min))
+        assertEquals("04:59", LockoutPolicy.formatRemaining(5 * min - 1_000))
+        assertEquals("00:01", LockoutPolicy.formatRemaining(1))      // 1 ms tersisa tetap "00:01", bukan "00:00"
+        assertEquals("00:00", LockoutPolicy.formatRemaining(0))
+        assertEquals("00:00", LockoutPolicy.formatRemaining(-5))
+        assertEquals("01:00:00", LockoutPolicy.formatRemaining(60 * min))
+        assertEquals("24:00:00", LockoutPolicy.formatRemaining(24 * 60 * min))
+    }
+
+    @Test
     fun noLock_meansZero() {
         assertEquals(0, LockoutPolicy.remaining(0, 0, 123_456))
     }
