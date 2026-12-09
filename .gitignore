@@ -18,3 +18,8 @@ local.properties
 app/google-services.json
 *.jks
 keystore.properties
+*.keystore
+release.properties
+# Kunci service account Firebase/GCP (akses admin penuh)
+*-firebase-adminsdk-*.json
+service-account*.json
