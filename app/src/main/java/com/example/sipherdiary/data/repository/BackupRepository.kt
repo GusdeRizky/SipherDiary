@@ -93,6 +93,18 @@ class BackupRepository(
         }
     }
 
+    /**
+     * Isi file "Unduh data saya" dalam format SDB2 (AES-256-GCM dengan kunci dari kode pemulihan).
+     * File hanya bisa dibuka oleh orang yang memegang kode pemulihan. Sesi samaran mendapat
+     * file terenkripsi yang isinya kosong (lihat EntryRepository.exportJson).
+     */
+    suspend fun exportEncrypted(): ByteArray = withContext(Dispatchers.Default) {
+        val key = prefs.getBackupKey() ?: error("Kode pemulihan belum dibuat")
+        val salt = prefs.getBackupSalt() ?: error("Salt backup tidak ditemukan")
+        val plain = entries.exportJson().toString().toByteArray(Charsets.UTF_8)
+        RecoveryKeyManager.encryptExport(plain, key, salt)
+    }
+
     suspend fun markDeferred() = prefs.setLastBackup(System.currentTimeMillis(), "DEFERRED_UNSAFE_NET")
 
     suspend fun listBackups(): List<BackupMeta> = withContext(Dispatchers.IO) {

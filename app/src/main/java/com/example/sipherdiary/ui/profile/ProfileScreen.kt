@@ -136,7 +136,7 @@ fun ProfileScreen(
                 SipherCard {
                     NavRow(Icons.Outlined.Password, "Ganti PIN", "Wajib memasukkan PIN lama") { showPinDialog = true }
                     HorizontalDivider(color = SipherColor.Line)
-                    NavRow(Icons.Outlined.Download, "Unduh data saya", "Ekspor catatan ke file JSON", onClick = onExportData)
+                    NavRow(Icons.Outlined.Download, "Unduh data saya", "Ekspor terenkripsi (.sdb), dibuka dengan kode pemulihan", onClick = onExportData)
                     HorizontalDivider(color = SipherColor.Line)
                     NavRow(
                         Icons.Outlined.Policy, "Hak data (UU PDP No. 27/2022)",

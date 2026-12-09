@@ -706,17 +706,19 @@ class MainActivity : FragmentActivity() {
             devices = container.authRepository.devices()
         }
 
+        // Ekspor terenkripsi SDB2: isi catatan tidak pernah ditulis polos ke penyimpanan bersama
         val exportLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.CreateDocument("application/json")
+            ActivityResultContracts.CreateDocument("application/octet-stream")
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
             scope.launch {
                 runCatching {
-                    val json = container.entryRepository.exportJson().toString(2)
+                    val blob = container.backupRepository.exportEncrypted()
                     withContext(Dispatchers.IO) {
-                        contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                        val out = contentResolver.openOutputStream(uri) ?: error("File tujuan tidak bisa dibuka")
+                        out.use { it.write(blob) }
                     }
-                }.onSuccess { toast("Data diekspor. File ini TIDAK terenkripsi, simpan baik-baik.") }
+                }.onSuccess { toast("Data diekspor terenkripsi. Hanya bisa dibuka dengan kode pemulihanmu.") }
                     .onFailure { toast("Gagal mengekspor: ${it.message}") }
             }
         }
@@ -755,7 +757,7 @@ class MainActivity : FragmentActivity() {
             },
             onExportData = {
                 val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-                exportLauncher.launch("sipherdiary-export-$date.json")
+                exportLauncher.launch("sipherdiary-export-$date.sdb")
             },
             onRemoveDevice = { id ->
                 scope.launch {
