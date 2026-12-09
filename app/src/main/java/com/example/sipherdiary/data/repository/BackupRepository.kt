@@ -6,6 +6,7 @@ import com.example.sipherdiary.data.remote.BackendMode
 import com.example.sipherdiary.data.remote.FirebaseGateway
 import com.example.sipherdiary.data.remote.await
 import com.example.sipherdiary.security.RecoveryKeyManager
+import com.google.firebase.storage.StorageException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -140,13 +141,23 @@ class BackupRepository(
     }
 
     // ---------------------------------------------------------------- Hapus semua (hak UU PDP)
-    suspend fun deleteAllBackups() = withContext(Dispatchers.IO) {
-        if (gateway.mode == BackendMode.MISCONFIGURED) return@withContext
+    /**
+     * Hapus semua file backup di Storage. Melempar exception jika ada file yang gagal dihapus,
+     * supaya alur hapus akun BERHENTI sebelum akun Auth dihapus (kalau akun sudah terhapus,
+     * file yatim tidak bisa dihapus lagi oleh pengguna).
+     */
+    suspend fun deleteAllBackups(): Unit = withContext(Dispatchers.IO) {
+        requireBackend()
         if (gateway.isConfigured) {
             val uid = gateway.currentUid ?: return@withContext
-            listFirebase().forEach { meta ->
-                runCatching { gateway.storage!!.reference.child(storagePath(uid, meta.id)).delete().await() }
+            val failed = listFirebase().count { meta ->
+                val error = runCatching {
+                    gateway.storage!!.reference.child(storagePath(uid, meta.id)).delete().await()
+                }.exceptionOrNull()
+                // File yang memang sudah tidak ada dianggap berhasil terhapus
+                error != null && (error as? StorageException)?.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND
             }
+            check(failed == 0) { "$failed file backup gagal dihapus" }
         } else {
             simDir.deleteRecursively()
         }

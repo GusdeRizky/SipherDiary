@@ -72,7 +72,7 @@ import java.util.Locale
 /** Layar yang hanya boleh dibuka saat sesi TIDAK terkunci. */
 private val PROTECTED_ROUTES = setOf(
     "home", "editor/{entryId}", "calendar", "security", "backup",
-    "wifi_check/{forBackup}", "intruder_log", "profile"
+    "wifi_check/{forBackup}", "intruder_log", "profile", "otp_reauth"
 )
 
 class MainActivity : FragmentActivity() {
@@ -230,6 +230,30 @@ class MainActivity : FragmentActivity() {
                     onResendClicked = {
                         scope.launch {
                             val r = container.authRepository.sendOtp(this@MainActivity, pendingPhone, resend = true)
+                            if (r is OtpSendResult.Failed) toast(r.message) else toast("Kode OTP dikirim ulang")
+                        }
+                    }
+                )
+            }
+
+            // 03b. Verifikasi ulang akun dengan OTP sebelum hapus akun (AU10)
+            composable("otp_reauth") {
+                val phone = account?.label.orEmpty()
+                OtpScreen(
+                    phoneNumber = phone,
+                    onBackClicked = { nav.popBackStack() },
+                    onVerifyClicked = { code ->
+                        scope.launch {
+                            val error = container.authRepository.confirmReauthOtp(code)
+                            if (error == null) {
+                                toast("Verifikasi berhasil. Ketuk Hapus akun sekali lagi.")
+                                nav.popBackStack()
+                            } else toast(error)
+                        }
+                    },
+                    onResendClicked = {
+                        scope.launch {
+                            val r = container.authRepository.sendOtp(this@MainActivity, phone, resend = true, forReauth = true)
                             if (r is OtpSendResult.Failed) toast(r.message) else toast("Kode OTP dikirim ulang")
                         }
                     }
@@ -788,8 +812,48 @@ class MainActivity : FragmentActivity() {
                         pinError = "PIN salah"
                         return@launch
                     }
+
+                    // AU10: verifikasi ulang akun SEBELUM menghapus apa pun. Firebase menolak
+                    // user.delete() jika login terakhir sudah lama; dulu backup sudah terhapus
+                    // duluan lalu akun gagal dihapus (data setengah terhapus).
+                    if (container.authRepository.needsReauthentication()) {
+                        val acc = container.authRepository.account()
+                        if (acc.provider == "google") {
+                            busy = "Verifikasi ulang akun Google…"
+                            val error = container.authRepository.reauthenticateWithGoogle(this@MainActivity)
+                            busy = null
+                            if (error != null) {
+                                pinError = error
+                                return@launch
+                            }
+                        } else {
+                            busy = "Mengirim kode verifikasi…"
+                            val r = container.authRepository.sendOtp(this@MainActivity, acc.label, forReauth = true)
+                            busy = null
+                            when (r) {
+                                OtpSendResult.CodeSent -> {
+                                    toast("Masukkan kode OTP untuk verifikasi ulang")
+                                    nav.navigate("otp_reauth")
+                                    return@launch
+                                }
+                                OtpSendResult.AutoVerified -> Unit // sudah terverifikasi otomatis
+                                is OtpSendResult.Failed -> {
+                                    pinError = r.message
+                                    return@launch
+                                }
+                            }
+                        }
+                    }
+
+                    // Urutan: file backup (Storage) → dokumen Firestore → akun Auth → data lokal.
+                    // Berhenti di langkah pertama yang gagal agar bisa diulang.
                     busy = "Menghapus backup cloud…"
-                    container.backupRepository.deleteAllBackups()
+                    val backupError = runCatching { container.backupRepository.deleteAllBackups() }.exceptionOrNull()
+                    if (backupError != null) {
+                        busy = null
+                        pinError = "Gagal menghapus backup cloud (${backupError.message}). Akun belum dihapus, coba lagi."
+                        return@launch
+                    }
                     busy = "Menghapus akun…"
                     val cloudError = container.authRepository.deleteCloudAccount()
                     if (cloudError != null) {
