@@ -35,12 +35,14 @@ import com.example.sipherdiary.data.repository.DeviceInfo
 import com.example.sipherdiary.data.repository.DiaryEntry
 import com.example.sipherdiary.data.repository.OtpSendResult
 import com.example.sipherdiary.security.BiometricHelper
+import com.example.sipherdiary.security.Capability
 import com.example.sipherdiary.security.IntruderCamera
 import com.example.sipherdiary.security.NetCheckResult
 import com.example.sipherdiary.security.PinResult
 import com.example.sipherdiary.security.RecoveryKeyManager
 import com.example.sipherdiary.security.SecurityState
 import com.example.sipherdiary.security.SessionManager
+import com.example.sipherdiary.security.SessionPolicy
 import com.example.sipherdiary.security.SessionState
 import com.example.sipherdiary.ui.auth.LoginScreen
 import com.example.sipherdiary.ui.auth.OtpScreen
@@ -60,6 +62,7 @@ import com.example.sipherdiary.ui.setup.CreatePinScreen
 import com.example.sipherdiary.ui.theme.SipherColor
 import com.example.sipherdiary.ui.theme.SipherDiaryTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -69,7 +72,7 @@ import java.util.Locale
 /** Layar yang hanya boleh dibuka saat sesi TIDAK terkunci. */
 private val PROTECTED_ROUTES = setOf(
     "home", "editor/{entryId}", "calendar", "security", "backup",
-    "wifi_check/{forBackup}", "intruder_log", "profile"
+    "wifi_check/{forBackup}", "intruder_log", "profile", "otp_reauth"
 )
 
 class MainActivity : FragmentActivity() {
@@ -233,6 +236,30 @@ class MainActivity : FragmentActivity() {
                 )
             }
 
+            // 03b. Verifikasi ulang akun dengan OTP sebelum hapus akun (AU10)
+            composable("otp_reauth") {
+                val phone = account?.label.orEmpty()
+                OtpScreen(
+                    phoneNumber = phone,
+                    onBackClicked = { nav.popBackStack() },
+                    onVerifyClicked = { code ->
+                        scope.launch {
+                            val error = container.authRepository.confirmReauthOtp(code)
+                            if (error == null) {
+                                toast("Verifikasi berhasil. Ketuk Hapus akun sekali lagi.")
+                                nav.popBackStack()
+                            } else toast(error)
+                        }
+                    },
+                    onResendClicked = {
+                        scope.launch {
+                            val r = container.authRepository.sendOtp(this@MainActivity, phone, resend = true, forReauth = true)
+                            if (r is OtpSendResult.Failed) toast(r.message) else toast("Kode OTP dikirim ulang")
+                        }
+                    }
+                )
+            }
+
             // 04. Buat PIN & Biometrik
             composable("create_pin") {
                 CreatePinScreen(
@@ -376,13 +403,18 @@ class MainActivity : FragmentActivity() {
             }
 
             // 08. Peringatan Penyusup (setelah PIN salah 3×)
+            // Sesi masih terkunci: riwayat & foto penyusup TIDAK dimuat sama sekali.
             composable("intruder_alert") {
-                val logs by container.intruderRepository.observeLogs().collectAsState(initial = emptyList())
-                var lockUntil by remember { mutableLongStateOf(0L) }
-                LaunchedEffect(Unit) { lockUntil = prefs.getLockUntil() }
+                var lockRemaining by remember { mutableLongStateOf(0L) }
+                var photoTaken by remember { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    lockRemaining = container.pinManager.lockRemainingMillis()
+                    photoTaken = container.intruderRepository.observeLogs().first().firstOrNull()?.photoPath != null
+                }
                 IntruderAlertScreen(
-                    logs = logs,
-                    lockUntilMillis = lockUntil,
+                    logs = emptyList(),
+                    lockRemainingMillis = lockRemaining,
+                    photoTaken = photoTaken,
                     loadPhoto = { container.intruderRepository.loadPhoto(it) },
                     isHistoryMode = false,
                     onBack = { nav.popBackStack() },
@@ -393,18 +425,21 @@ class MainActivity : FragmentActivity() {
 
             // 08b. Riwayat penyusup (dibuka pemilik dari Pusat Keamanan)
             composable("intruder_log") {
+                // Sesi samaran melihat log kosong dan tidak bisa menandai/menghapus log asli
+                val canView = SessionPolicy.allows(session, Capability.VIEW_INTRUDER_LOG)
                 val logs by container.intruderRepository.observeLogs().collectAsState(initial = emptyList())
                 DisposableEffect(Unit) {
-                    onDispose { scope.launch { container.intruderRepository.markAllSeen() } }
+                    onDispose { if (canView) scope.launch { container.intruderRepository.markAllSeen() } }
                 }
                 IntruderAlertScreen(
-                    logs = logs,
-                    lockUntilMillis = 0L,
+                    logs = if (canView) logs else emptyList(),
+                    lockRemainingMillis = 0L,
+                    photoTaken = false,
                     loadPhoto = { container.intruderRepository.loadPhoto(it) },
                     isHistoryMode = true,
                     onBack = { nav.popBackStack() },
                     onTryAgain = {},
-                    onClearLogs = { scope.launch { container.intruderRepository.wipe() } }
+                    onClearLogs = { if (canView) scope.launch { container.intruderRepository.wipe() } }
                 )
             }
 
@@ -476,6 +511,8 @@ class MainActivity : FragmentActivity() {
 
             // 11. Backup & Pemulihan
             composable("backup") {
+                // Sesi samaran: layar tampil normal tetapi tanpa riwayat backup asli
+                val isOwner = SessionPolicy.allows(session, Capability.MANUAL_BACKUP)
                 var backups by remember { mutableStateOf<List<BackupMeta>>(emptyList()) }
                 var loading by remember { mutableStateOf(true) }
                 var restoring by remember { mutableStateOf(false) }
@@ -484,14 +521,14 @@ class MainActivity : FragmentActivity() {
                 val lastStatus by prefs.lastBackupStatusFlow.collectAsState(initial = null)
 
                 LaunchedEffect(Unit) {
-                    backups = container.backupRepository.listBackups()
+                    backups = if (isOwner) container.backupRepository.listBackups() else emptyList()
                     loading = false
                 }
                 BackupScreen(
                     backups = backups,
                     isLoading = loading,
-                    lastBackupAt = lastAt,
-                    lastStatus = lastStatus,
+                    lastBackupAt = if (isOwner) lastAt else 0L,
+                    lastStatus = if (isOwner) lastStatus else null,
                     entryCount = entries.size,
                     isDemoMode = container.backupRepository.isDemoMode,
                     isRestoring = restoring,
@@ -501,9 +538,13 @@ class MainActivity : FragmentActivity() {
                         scope.launch {
                             restoring = true
                             restoreError = null
-                            container.backupRepository.restoreLatest(code)
-                                .onSuccess { toast("$it catatan dipulihkan") }
-                                .onFailure { restoreError = it.message ?: "Pemulihan gagal" }
+                            if (!SessionPolicy.allows(SessionManager.state.value, Capability.RESTORE)) {
+                                restoreError = "Kode pemulihan salah"
+                            } else {
+                                container.backupRepository.restoreLatest(code)
+                                    .onSuccess { toast("$it catatan dipulihkan") }
+                                    .onFailure { restoreError = it.message ?: "Pemulihan gagal" }
+                            }
                             restoring = false
                         }
                     },
@@ -549,11 +590,12 @@ class MainActivity : FragmentActivity() {
                     checking = false
                     if (forBackup && result?.allowsBackup == false) container.backupRepository.markDeferred()
                 }
+                // Android 12+: lokasi akurat (FINE) wajib diminta bersama lokasi perkiraan (COARSE)
                 val locationLauncher = rememberLauncherForActivityResult(
-                    ActivityResultContracts.RequestPermission()
-                ) { granted ->
+                    ActivityResultContracts.RequestMultiplePermissions()
+                ) { result ->
                     runKey++
-                    if (granted) scanKey++
+                    if (result[Manifest.permission.ACCESS_FINE_LOCATION] == true) scanKey++
                 }
 
                 val needsLocation = !container.networkChecker.hasLocationPermission() &&
@@ -565,12 +607,24 @@ class MainActivity : FragmentActivity() {
                     forBackup = forBackup,
                     isBackingUp = backingUp,
                     needsLocationPermission = needsLocation,
-                    onRequestLocation = { locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION) },
+                    onRequestLocation = {
+                        locationLauncher.launch(
+                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        )
+                    },
                     onRecheck = { runKey++ },
                     onProceedBackup = {
                         val net = result ?: return@WifiCheckScreen
                         scope.launch {
                             backingUp = true
+                            if (!SessionPolicy.allows(SessionManager.state.value, Capability.MANUAL_BACKUP)) {
+                                // Sesi samaran: pura-pura berhasil, tidak ada yang diunggah.
+                                // Backup kosong tidak boleh dibuat karena akan menggeser backup asli (maks 5).
+                                toast("Backup berhasil: 0 catatan terenkripsi")
+                                backingUp = false
+                                nav.popBackStack()
+                                return@launch
+                            }
                             when (val r = container.backupRepository.backupNow(net.shortLabel)) {
                                 is BackupResult.Success -> {
                                     toast("Backup berhasil: ${r.entryCount} catatan terenkripsi")
@@ -587,7 +641,9 @@ class MainActivity : FragmentActivity() {
                     scanMessage = scanMessage,
                     onScanNearby = {
                         if (container.networkChecker.hasLocationPermission()) scanKey++
-                        else locationLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                        else locationLauncher.launch(
+                            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+                        )
                     }
                 )
             }
@@ -606,7 +662,12 @@ class MainActivity : FragmentActivity() {
         val intruderPhoto by prefs.intruderPhotoFlow.collectAsState(initial = true)
         val autoLock by prefs.autoLockFlow.collectAsState(initial = 1)
         val lastBackupAt by prefs.lastBackupAtFlow.collectAsState(initial = 0L)
-        val unseen by container.database.intruderDao().observeUnseenCount().collectAsState(initial = 0)
+        val unseenReal by container.database.intruderDao().observeUnseenCount().collectAsState(initial = 0)
+        val session by SessionManager.state.collectAsState()
+        val isOwner = SessionPolicy.allows(session, Capability.CHANGE_SECURITY_SETTINGS)
+        val unseen = if (isOwner) unseenReal else 0
+        /** Sesi samaran tidak boleh mematikan kontrol keamanan milik pemilik. */
+        fun ownerOnly(action: () -> Unit) { if (isOwner) action() }
         var hasRecovery by remember { mutableStateOf(false) }
         var cameraGranted by remember { mutableStateOf(IntruderCamera.hasPermission(this)) }
         LaunchedEffect(Unit) { hasRecovery = prefs.hasRecoveryKey() }
@@ -647,17 +708,21 @@ class MainActivity : FragmentActivity() {
             unseenIntruders = unseen,
             lastBackupText = lastBackupText,
             onBiometricChange = { enable ->
-                if (enable) {
-                    // Konfirmasi dengan sidik jari sebelum diaktifkan
-                    BiometricHelper.showPrompt(this, onSuccess = { scope.launch { prefs.setBiometricEnabled(true) } })
-                } else scope.launch { prefs.setBiometricEnabled(false) }
+                ownerOnly {
+                    if (enable) {
+                        // Konfirmasi dengan sidik jari sebelum diaktifkan
+                        BiometricHelper.showPrompt(this, onSuccess = { scope.launch { prefs.setBiometricEnabled(true) } })
+                    } else scope.launch { prefs.setBiometricEnabled(false) }
+                }
             },
-            onAntiScreenshotChange = { scope.launch { prefs.setAntiScreenshot(it) } },
+            onAntiScreenshotChange = { ownerOnly { scope.launch { prefs.setAntiScreenshot(it) } } },
             onIntruderPhotoChange = { enable ->
-                if (enable && !cameraGranted) cameraLauncher.launch(Manifest.permission.CAMERA)
-                else scope.launch { prefs.setIntruderPhoto(enable) }
+                ownerOnly {
+                    if (enable && !cameraGranted) cameraLauncher.launch(Manifest.permission.CAMERA)
+                    else scope.launch { prefs.setIntruderPhoto(enable) }
+                }
             },
-            onAutoLockChange = { scope.launch { prefs.setAutoLockMinutes(it) } },
+            onAutoLockChange = { ownerOnly { scope.launch { prefs.setAutoLockMinutes(it) } } },
             onOpenBackup = { nav.navigate("backup") },
             onOpenWifiCheck = { nav.navigate("wifi_check/false") },
             onOpenIntruderLog = { nav.navigate("intruder_log") },
@@ -679,17 +744,19 @@ class MainActivity : FragmentActivity() {
             devices = container.authRepository.devices()
         }
 
+        // Ekspor terenkripsi SDB2: isi catatan tidak pernah ditulis polos ke penyimpanan bersama
         val exportLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.CreateDocument("application/json")
+            ActivityResultContracts.CreateDocument("application/octet-stream")
         ) { uri ->
             if (uri == null) return@rememberLauncherForActivityResult
             scope.launch {
                 runCatching {
-                    val json = container.entryRepository.exportJson().toString(2)
+                    val blob = container.backupRepository.exportEncrypted()
                     withContext(Dispatchers.IO) {
-                        contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                        val out = contentResolver.openOutputStream(uri) ?: error("File tujuan tidak bisa dibuka")
+                        out.use { it.write(blob) }
                     }
-                }.onSuccess { toast("Data diekspor. File ini TIDAK terenkripsi, simpan baik-baik.") }
+                }.onSuccess { toast("Data diekspor terenkripsi. Hanya bisa dibuka dengan kode pemulihanmu.") }
                     .onFailure { toast("Gagal mengekspor: ${it.message}") }
             }
         }
@@ -703,6 +770,11 @@ class MainActivity : FragmentActivity() {
             onChangePin = { old, new ->
                 scope.launch {
                     pinError = null
+                    if (!SessionPolicy.allows(SessionManager.state.value, Capability.CHANGE_SECURITY_SETTINGS)) {
+                        pinError = "" // sesi samaran: tampak berhasil, PIN asli tidak berubah
+                        toast("PIN berhasil diganti")
+                        return@launch
+                    }
                     when (val r = container.pinManager.verify(old)) {
                         PinResult.Ok -> {
                             if (container.pinManager.isWeakPin(new)) {
@@ -723,7 +795,7 @@ class MainActivity : FragmentActivity() {
             },
             onExportData = {
                 val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-                exportLauncher.launch("sipherdiary-export-$date.json")
+                exportLauncher.launch("sipherdiary-export-$date.sdb")
             },
             onRemoveDevice = { id ->
                 scope.launch {
@@ -741,12 +813,54 @@ class MainActivity : FragmentActivity() {
             onDeleteAccount = { pin ->
                 scope.launch {
                     pinError = null
-                    if (container.pinManager.verify(pin) != PinResult.Ok) {
+                    if (!SessionPolicy.allows(SessionManager.state.value, Capability.CHANGE_SECURITY_SETTINGS) ||
+                        container.pinManager.verify(pin) != PinResult.Ok
+                    ) {
                         pinError = "PIN salah"
                         return@launch
                     }
+
+                    // AU10: verifikasi ulang akun SEBELUM menghapus apa pun. Firebase menolak
+                    // user.delete() jika login terakhir sudah lama; dulu backup sudah terhapus
+                    // duluan lalu akun gagal dihapus (data setengah terhapus).
+                    if (container.authRepository.needsReauthentication()) {
+                        val acc = container.authRepository.account()
+                        if (acc.provider == "google") {
+                            busy = "Verifikasi ulang akun Google…"
+                            val error = container.authRepository.reauthenticateWithGoogle(this@MainActivity)
+                            busy = null
+                            if (error != null) {
+                                pinError = error
+                                return@launch
+                            }
+                        } else {
+                            busy = "Mengirim kode verifikasi…"
+                            val r = container.authRepository.sendOtp(this@MainActivity, acc.label, forReauth = true)
+                            busy = null
+                            when (r) {
+                                OtpSendResult.CodeSent -> {
+                                    toast("Masukkan kode OTP untuk verifikasi ulang")
+                                    nav.navigate("otp_reauth")
+                                    return@launch
+                                }
+                                OtpSendResult.AutoVerified -> Unit // sudah terverifikasi otomatis
+                                is OtpSendResult.Failed -> {
+                                    pinError = r.message
+                                    return@launch
+                                }
+                            }
+                        }
+                    }
+
+                    // Urutan: file backup (Storage) → dokumen Firestore → akun Auth → data lokal.
+                    // Berhenti di langkah pertama yang gagal agar bisa diulang.
                     busy = "Menghapus backup cloud…"
-                    container.backupRepository.deleteAllBackups()
+                    val backupError = runCatching { container.backupRepository.deleteAllBackups() }.exceptionOrNull()
+                    if (backupError != null) {
+                        busy = null
+                        pinError = "Gagal menghapus backup cloud (${backupError.message}). Akun belum dihapus, coba lagi."
+                        return@launch
+                    }
                     busy = "Menghapus akun…"
                     val cloudError = container.authRepository.deleteCloudAccount()
                     if (cloudError != null) {

@@ -2,17 +2,22 @@ package com.example.sipherdiary.data.repository
 
 import android.app.Activity
 import android.os.Build
+import android.os.SystemClock
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import com.example.sipherdiary.data.prefs.SecurePrefs
+import com.example.sipherdiary.data.remote.BackendMode
 import com.example.sipherdiary.data.remote.FirebaseGateway
 import com.example.sipherdiary.data.remote.await
+import com.example.sipherdiary.security.ReauthPolicy
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.FirebaseException
 import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthOptions
@@ -63,24 +68,55 @@ class AuthRepository(
     private var resendToken: PhoneAuthProvider.ForceResendingToken? = null
     private var pendingPhone: String = ""
 
-    val isDemoMode: Boolean get() = !gateway.isConfigured
+    /** Waktu (elapsedRealtime) login atau verifikasi ulang terakhir di proses ini; -1 = belum ada. */
+    private var lastAuthAtElapsed: Long = -1L
 
-    suspend fun isSignedIn(): Boolean =
-        if (gateway.isConfigured) gateway.auth?.currentUser != null else prefs.isDemoSignedIn()
+    private fun markAuthenticated() {
+        lastAuthAtElapsed = SystemClock.elapsedRealtime()
+    }
+
+    val isDemoMode: Boolean get() = gateway.mode == BackendMode.DEMO
+
+    suspend fun isSignedIn(): Boolean = when (gateway.mode) {
+        BackendMode.FIREBASE -> gateway.auth?.currentUser != null
+        BackendMode.DEMO -> prefs.isDemoSignedIn()
+        BackendMode.MISCONFIGURED -> false
+    }
 
     // ---------------------------------------------------------------- OTP SMS
-    suspend fun sendOtp(activity: Activity, phone: String, resend: Boolean = false): OtpSendResult {
+    /**
+     * @param forReauth true = verifikasi ulang akun yang SEDANG masuk (sebelum hapus akun),
+     *   bukan login baru. Kredensial dipakai untuk user.reauthenticate(), yang ditolak Firebase
+     *   jika nomor HP milik akun lain.
+     */
+    suspend fun sendOtp(
+        activity: Activity,
+        phone: String,
+        resend: Boolean = false,
+        forReauth: Boolean = false
+    ): OtpSendResult {
         pendingPhone = phone
-        val auth = gateway.auth ?: return OtpSendResult.CodeSent   // mode demo: kode = 123456
+        val auth = gateway.auth ?: return if (isDemoMode) {
+            OtpSendResult.CodeSent   // mode demo (debug saja): kode = 123456
+        } else {
+            OtpSendResult.Failed(BackendMode.MISCONFIGURED_MESSAGE)
+        }
 
         return suspendCancellableCoroutine { cont ->
             val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
                 override fun onVerificationCompleted(credential: PhoneAuthCredential) {
-                    auth.signInWithCredential(credential).addOnCompleteListener { task ->
+                    val onDone = { success: Boolean, error: Exception? ->
+                        if (success && forReauth) markAuthenticated()
                         if (cont.isActive) cont.resume(
-                            if (task.isSuccessful) OtpSendResult.AutoVerified
-                            else OtpSendResult.Failed(task.exception?.localizedMessage ?: "Verifikasi gagal")
+                            if (success) OtpSendResult.AutoVerified
+                            else OtpSendResult.Failed(error?.let { reauthError(it) } ?: "Verifikasi gagal")
                         )
+                    }
+                    val user = auth.currentUser
+                    if (forReauth && user != null) {
+                        user.reauthenticate(credential).addOnCompleteListener { onDone(it.isSuccessful, it.exception) }
+                    } else {
+                        auth.signInWithCredential(credential).addOnCompleteListener { onDone(it.isSuccessful, it.exception) }
                     }
                 }
 
@@ -116,6 +152,7 @@ class AuthRepository(
         if (code.length != 6) return "Kode OTP harus 6 digit"
         val auth = gateway.auth
         if (auth == null) {
+            if (!isDemoMode) return BackendMode.MISCONFIGURED_MESSAGE
             if (code != DEMO_OTP) return "Kode salah. Mode demo: gunakan $DEMO_OTP"
             prefs.setDemoSignedIn(true)
             prefs.saveAccount("phone", pendingPhone, pendingPhone)
@@ -134,40 +171,80 @@ class AuthRepository(
     /** Dipanggil setelah verifikasi otomatis (AutoVerified). */
     suspend fun completeAutoVerified() = onSignedIn("phone", pendingPhone, pendingPhone)
 
+    // ---------------------------------------------------------------- Verifikasi ulang (AU10)
+    /** true jika akun cloud harus diverifikasi ulang sebelum aksi yang tidak bisa dibatalkan. */
+    fun needsReauthentication(): Boolean {
+        if (gateway.auth?.currentUser == null) return false // mode demo / tidak ada akun cloud
+        return !ReauthPolicy.isRecent(lastAuthAtElapsed, SystemClock.elapsedRealtime())
+    }
+
+    /** Konfirmasi kode OTP yang dikirim lewat sendOtp(forReauth = true). @return null jika sukses. */
+    suspend fun confirmReauthOtp(code: String): String? {
+        if (code.length != 6) return "Kode OTP harus 6 digit"
+        val user = gateway.auth?.currentUser ?: return "Belum masuk ke akun"
+        val id = verificationId ?: return "Minta kode OTP terlebih dahulu"
+        return runCatching {
+            user.reauthenticate(PhoneAuthProvider.getCredential(id, code)).await()
+            markAuthenticated()
+        }.exceptionOrNull()?.let { reauthError(it) }
+    }
+
+    /** Verifikasi ulang dengan akun Google yang sama. @return null jika sukses. */
+    suspend fun reauthenticateWithGoogle(activity: Activity): String? {
+        val user = gateway.auth?.currentUser ?: return "Belum masuk ke akun"
+        return runCatching {
+            val google = requestGoogleCredential(activity)
+            user.reauthenticate(GoogleAuthProvider.getCredential(google.idToken, null)).await()
+            markAuthenticated()
+        }.exceptionOrNull()?.let { reauthError(it) }
+    }
+
+    private fun reauthError(e: Throwable): String = when (e) {
+        is FirebaseAuthInvalidCredentialsException -> "Kode OTP atau kredensial salah/kedaluwarsa"
+        is FirebaseAuthInvalidUserException -> "Akun yang diverifikasi berbeda dengan akun yang sedang masuk"
+        else -> e.localizedMessage ?: "Verifikasi ulang gagal"
+    }
+
     // ---------------------------------------------------------------- Google SSO
     /** @return null jika sukses, atau pesan error. */
     suspend fun signInWithGoogle(activity: Activity): String? {
         val auth = gateway.auth
         if (auth == null) {
+            if (!isDemoMode) return BackendMode.MISCONFIGURED_MESSAGE
             prefs.setDemoSignedIn(true)
             prefs.saveAccount("google", "demo@gmail.com", "Pengguna Demo")
             return null
         }
-        val webClientIdRes = activity.resources.getIdentifier("default_web_client_id", "string", activity.packageName)
-        if (webClientIdRes == 0) return "Google Sign-In belum diaktifkan di Firebase (default_web_client_id kosong)"
-        val webClientId = activity.getString(webClientIdRes)
-        if (webClientId.isBlank()) return "Aktifkan provider Google di Firebase, lalu unduh ulang google-services.json"
-
         return runCatching {
-            val option = GetGoogleIdOption.Builder()
-                .setServerClientId(webClientId)
-                .setFilterByAuthorizedAccounts(false)
-                .build()
-            val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
-            val result = CredentialManager.create(activity).getCredential(activity, request)
-            val credential = result.credential
-            require(
-                credential is CustomCredential &&
-                        credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-            ) { "Kredensial Google tidak dikenali" }
-            val google = GoogleIdTokenCredential.createFrom(credential.data)
+            val google = requestGoogleCredential(activity)
             auth.signInWithCredential(GoogleAuthProvider.getCredential(google.idToken, null)).await()
             onSignedIn("google", google.id, google.displayName ?: google.id)
         }.exceptionOrNull()?.let { it.localizedMessage ?: "Login Google gagal" }
     }
 
+    /** Minta ID token Google lewat Credential Manager. Melempar exception berisi pesan jika gagal. */
+    private suspend fun requestGoogleCredential(activity: Activity): GoogleIdTokenCredential {
+        val webClientIdRes = activity.resources.getIdentifier("default_web_client_id", "string", activity.packageName)
+        check(webClientIdRes != 0) { "Google Sign-In belum diaktifkan di Firebase (default_web_client_id kosong)" }
+        val webClientId = activity.getString(webClientIdRes)
+        check(webClientId.isNotBlank()) { "Aktifkan provider Google di Firebase, lalu unduh ulang google-services.json" }
+
+        val option = GetGoogleIdOption.Builder()
+            .setServerClientId(webClientId)
+            .setFilterByAuthorizedAccounts(false)
+            .build()
+        val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
+        val credential = CredentialManager.create(activity).getCredential(activity, request).credential
+        require(
+            credential is CustomCredential &&
+                    credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+        ) { "Kredensial Google tidak dikenali" }
+        return GoogleIdTokenCredential.createFrom(credential.data)
+    }
+
     // ---------------------------------------------------------------- Akun & perangkat
     private suspend fun onSignedIn(provider: String, label: String, displayName: String) {
+        markAuthenticated()
         prefs.saveAccount(provider, label, displayName)
         val uid = gateway.currentUid ?: return
         // Catat persetujuan privasi (UU PDP) & profil minimal. Tidak ada isi catatan di sini.
@@ -243,9 +320,13 @@ class AuthRepository(
         prefs.setDemoSignedIn(false)
     }
 
-    /** Hapus data akun di Firestore & akun Firebase Auth. @return null jika sukses. */
+    /**
+     * Hapus data akun di Firestore & akun Firebase Auth. @return null jika sukses.
+     * Panggil setelah needsReauthentication() == false dan file backup di Storage sudah terhapus;
+     * akun Auth dihapus PALING AKHIR karena aturan Firestore/Storage butuh request.auth.
+     */
     suspend fun deleteCloudAccount(): String? {
-        val auth = gateway.auth ?: return null
+        val auth = gateway.auth ?: return if (isDemoMode) null else BackendMode.MISCONFIGURED_MESSAGE
         val user = auth.currentUser ?: return null
         val db = gateway.firestore!!
         return runCatching {
@@ -256,7 +337,12 @@ class AuthRepository(
             userDoc.delete().await()
             user.delete().await()
         }.exceptionOrNull()?.let {
-            "Gagal menghapus akun cloud: ${it.localizedMessage}. Coba keluar lalu masuk lagi, kemudian ulangi."
+            if (it is FirebaseAuthRecentLoginRequiredException) {
+                lastAuthAtElapsed = -1L // paksa verifikasi ulang pada percobaan berikutnya
+                "Demi keamanan, verifikasi ulang akunmu lalu ketuk Hapus akun sekali lagi."
+            } else {
+                "Gagal menghapus akun cloud: ${it.localizedMessage}. Coba lagi."
+            }
         }
     }
 }

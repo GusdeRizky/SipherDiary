@@ -25,7 +25,8 @@ android {
         // Jika app/google-services.json ada, nilai-nilainya dijadikan string resource
         // (google_app_id, gcm_defaultSenderId, dll). FirebaseInitProvider membaca
         // resource ini secara otomatis. Jika file tidak ada, aplikasi berjalan dalam
-        // "mode demo" (OTP & backup disimulasikan secara lokal).
+        // "mode demo" (OTP & backup disimulasikan secara lokal) — HANYA untuk build debug.
+        // Build rilis tanpa file ini digagalkan oleh task verifyReleaseFirebaseConfig di bawah.
         val gsFile = file("google-services.json")
         if (gsFile.exists()) {
             @Suppress("UNCHECKED_CAST")
@@ -69,6 +70,23 @@ android {
         compose = true
         resValues = true
     }
+}
+
+// RS4 (fail-closed): build rilis wajib memakai Firebase sungguhan, mode demo hanya untuk debug.
+// Pengaman kedua ada di runtime: BackendMode.MISCONFIGURED menolak login jika Firebase gagal dimuat.
+val verifyReleaseFirebaseConfig = tasks.register("verifyReleaseFirebaseConfig") {
+    description = "Gagal jika build rilis dibuat tanpa app/google-services.json"
+    val configFile = file("google-services.json")
+    doLast {
+        if (!configFile.exists()) {
+            throw GradleException(
+                "Build rilis membutuhkan app/google-services.json. Mode demo (OTP 123456) hanya untuk debug."
+            )
+        }
+    }
+}
+tasks.configureEach {
+    if (name == "preReleaseBuild") dependsOn(verifyReleaseFirebaseConfig)
 }
 
 dependencies {

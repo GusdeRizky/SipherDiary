@@ -1,5 +1,6 @@
 package com.example.sipherdiary.ui.intruder
 
+import android.os.SystemClock
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -22,6 +23,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.sipherdiary.data.local.entity.IntruderLogEntity
+import com.example.sipherdiary.security.LockoutPolicy
 import com.example.sipherdiary.ui.components.OutlineButton
 import com.example.sipherdiary.ui.components.PrimaryButton
 import com.example.sipherdiary.ui.components.ScreenHeader
@@ -35,29 +37,36 @@ import java.util.Locale
 
 /**
  * Layar 08 — Peringatan Penyusup.
- * Mode "terkunci": muncul setelah PIN salah 3×, menampilkan hitung mundur 5 menit.
- * Mode "riwayat": dibuka dari Pusat Keamanan untuk melihat log & foto penyusup.
+ * Mode "terkunci": muncul setelah PIN salah 3×, hanya menampilkan hitung mundur.
+ *   Orang yang belum membuka kunci TIDAK boleh melihat riwayat & foto penyusup.
+ * Mode "riwayat": dibuka pemilik dari Pusat Keamanan untuk melihat log & foto penyusup.
+ *
+ * @param logs  hanya ditampilkan di mode riwayat
+ * @param lockRemainingMillis  sisa kunci (jam monotonic); hitung mundur memakai elapsedRealtime
+ * @param photoTaken  apakah foto penyusup barusan berhasil diambil (untuk pesan peringatan)
  */
 @Composable
 fun IntruderAlertScreen(
     logs: List<IntruderLogEntity>,
-    lockUntilMillis: Long,
+    lockRemainingMillis: Long,
+    photoTaken: Boolean,
     loadPhoto: suspend (String?) -> ImageBitmap?,
     isHistoryMode: Boolean,
     onBack: () -> Unit,
     onTryAgain: () -> Unit,
     onClearLogs: () -> Unit
 ) {
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(lockUntilMillis) {
-        while (System.currentTimeMillis() < lockUntilMillis) {
+    val deadline = remember(lockRemainingMillis) { SystemClock.elapsedRealtime() + lockRemainingMillis }
+    var now by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    LaunchedEffect(deadline) {
+        while (SystemClock.elapsedRealtime() < deadline) {
+            now = SystemClock.elapsedRealtime()
             delay(1000)
-            now = System.currentTimeMillis()
         }
-        now = System.currentTimeMillis()
+        now = SystemClock.elapsedRealtime()
     }
-    val remainingSec = ((lockUntilMillis - now) / 1000).coerceAtLeast(0)
-    val latest = logs.firstOrNull()
+    val remainingMs = (deadline - now).coerceAtLeast(0)
+    val visibleLogs = if (isHistoryMode) logs else emptyList()
 
     Scaffold(containerColor = SipherColor.Bg) { inner ->
         LazyColumn(
@@ -98,19 +107,19 @@ fun IntruderAlertScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                if (latest?.photoPath != null)
+                                if (photoTaken)
                                     "Foto orang yang mencoba membuka diary sudah diambil dan disimpan terenkripsi."
                                 else "Percobaan masuk sudah dicatat.",
                                 fontSize = 13.5.sp, color = SipherColor.Ink600, textAlign = TextAlign.Center
                             )
                             Spacer(Modifier.height(14.dp))
                             Text(
-                                if (remainingSec > 0) "%02d:%02d".format(remainingSec / 60, remainingSec % 60) else "00:00",
+                                LockoutPolicy.formatRemaining(remainingMs),
                                 fontSize = 36.sp, fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace, color = SipherColor.Danger
                             )
                             Text(
-                                if (remainingSec > 0) "Aplikasi terkunci sementara" else "Kamu bisa mencoba lagi",
+                                if (remainingMs > 0) "Aplikasi terkunci sementara" else "Kamu bisa mencoba lagi",
                                 fontSize = 12.5.sp, color = SipherColor.Ink600
                             )
                         }
@@ -118,26 +127,28 @@ fun IntruderAlertScreen(
                 }
             }
 
-            item { SectionLabel("Riwayat percobaan (${logs.size})") }
+            if (isHistoryMode) {
+                item { SectionLabel("Riwayat percobaan (${visibleLogs.size})") }
 
-            if (logs.isEmpty()) {
-                item {
-                    SipherCard(color = SipherColor.Subtle) {
-                        Text("Belum ada percobaan masuk yang gagal.", fontSize = 13.5.sp, color = SipherColor.Ink600)
+                if (visibleLogs.isEmpty()) {
+                    item {
+                        SipherCard(color = SipherColor.Subtle) {
+                            Text("Belum ada percobaan masuk yang gagal.", fontSize = 13.5.sp, color = SipherColor.Ink600)
+                        }
                     }
+                } else {
+                    items(visibleLogs, key = { it.id }) { log -> IntruderLogCard(log, loadPhoto) }
                 }
-            } else {
-                items(logs, key = { it.id }) { log -> IntruderLogCard(log, loadPhoto) }
             }
 
             item {
                 Spacer(Modifier.height(4.dp))
                 if (isHistoryMode) {
-                    if (logs.isNotEmpty()) OutlineButton("Hapus semua log", onClearLogs, color = SipherColor.Danger)
+                    if (visibleLogs.isNotEmpty()) OutlineButton("Hapus semua log", onClearLogs, color = SipherColor.Danger)
                 } else {
                     PrimaryButton(
-                        text = if (remainingSec > 0) "Tunggu ${remainingSec} detik" else "Coba lagi",
-                        enabled = remainingSec == 0L,
+                        text = if (remainingMs > 0) "Tunggu ${LockoutPolicy.formatRemaining(remainingMs)}" else "Coba lagi",
+                        enabled = remainingMs == 0L,
                         onClick = onTryAgain
                     )
                 }

@@ -2,9 +2,11 @@ package com.example.sipherdiary.data.repository
 
 import android.content.Context
 import com.example.sipherdiary.data.prefs.SecurePrefs
+import com.example.sipherdiary.data.remote.BackendMode
 import com.example.sipherdiary.data.remote.FirebaseGateway
 import com.example.sipherdiary.data.remote.await
 import com.example.sipherdiary.security.RecoveryKeyManager
+import com.google.firebase.storage.StorageException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -32,7 +34,8 @@ sealed class BackupResult {
  * - File backup = JSON catatan → AES-256-GCM dengan kunci dari KODE PEMULIHAN.
  * - Firebase hanya menerima blob terenkripsi + metadata (waktu, ukuran, SHA-256, jenis jaringan).
  * - RPO 24 jam (BackupWorker harian), target RTO < 2 menit (unduh 1 file + dekripsi).
- * - Mode demo (tanpa Firebase): "cloud" disimulasikan di folder internal aplikasi.
+ * - Mode demo (build debug tanpa Firebase): "cloud" disimulasikan di folder internal aplikasi.
+ * - Konfigurasi rusak (BackendMode.MISCONFIGURED): semua operasi cloud ditolak, tidak jatuh ke simulasi.
  */
 class BackupRepository(
     private val context: Context,
@@ -46,7 +49,9 @@ class BackupRepository(
         private const val MAX_DOWNLOAD = 20L * 1024 * 1024
     }
 
-    val isDemoMode: Boolean get() = !gateway.isConfigured
+    val isDemoMode: Boolean get() = gateway.mode == BackendMode.DEMO
+
+    private fun requireBackend() = check(gateway.mode != BackendMode.MISCONFIGURED) { BackendMode.MISCONFIGURED_MESSAGE }
 
     private val simDir: File get() = File(context.filesDir, "cloud_sim").apply { mkdirs() }
     private val simIndex: File get() = File(simDir, "index.json")
@@ -68,7 +73,8 @@ class BackupRepository(
             ?: return@withContext BackupResult.Failed("Salt backup tidak ditemukan")
 
         runCatching {
-            val json = entries.exportJson()
+            requireBackend()
+            val json = entries.snapshotForBackup()
             val count = json.getJSONArray("entries").length()
             val blob = RecoveryKeyManager.encryptBackup(json.toString().toByteArray(Charsets.UTF_8), key, salt)
             val meta = BackupMeta(
@@ -88,10 +94,23 @@ class BackupRepository(
         }
     }
 
+    /**
+     * Isi file "Unduh data saya" dalam format SDB2 (AES-256-GCM dengan kunci dari kode pemulihan).
+     * File hanya bisa dibuka oleh orang yang memegang kode pemulihan. Sesi samaran mendapat
+     * file terenkripsi yang isinya kosong (lihat EntryRepository.exportJson).
+     */
+    suspend fun exportEncrypted(): ByteArray = withContext(Dispatchers.Default) {
+        val key = prefs.getBackupKey() ?: error("Kode pemulihan belum dibuat")
+        val salt = prefs.getBackupSalt() ?: error("Salt backup tidak ditemukan")
+        val plain = entries.exportJson().toString().toByteArray(Charsets.UTF_8)
+        RecoveryKeyManager.encryptExport(plain, key, salt)
+    }
+
     suspend fun markDeferred() = prefs.setLastBackup(System.currentTimeMillis(), "DEFERRED_UNSAFE_NET")
 
     suspend fun listBackups(): List<BackupMeta> = withContext(Dispatchers.IO) {
         runCatching {
+            requireBackend()
             if (gateway.isConfigured) listFirebase() else listSim()
         }.getOrDefault(emptyList()).sortedByDescending { it.createdAt }
     }
@@ -100,6 +119,7 @@ class BackupRepository(
     /** @return jumlah catatan yang dipulihkan, atau pesan error. */
     suspend fun restoreLatest(recoveryCode: String): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
+            requireBackend()
             val latest = listBackups().firstOrNull() ?: error("Belum ada backup di akun ini")
             val blob = if (gateway.isConfigured) downloadFirebase(latest) else File(simDir, "${latest.id}.enc").readBytes()
 
@@ -121,12 +141,23 @@ class BackupRepository(
     }
 
     // ---------------------------------------------------------------- Hapus semua (hak UU PDP)
-    suspend fun deleteAllBackups() = withContext(Dispatchers.IO) {
+    /**
+     * Hapus semua file backup di Storage. Melempar exception jika ada file yang gagal dihapus,
+     * supaya alur hapus akun BERHENTI sebelum akun Auth dihapus (kalau akun sudah terhapus,
+     * file yatim tidak bisa dihapus lagi oleh pengguna).
+     */
+    suspend fun deleteAllBackups(): Unit = withContext(Dispatchers.IO) {
+        requireBackend()
         if (gateway.isConfigured) {
             val uid = gateway.currentUid ?: return@withContext
-            listFirebase().forEach { meta ->
-                runCatching { gateway.storage!!.reference.child(storagePath(uid, meta.id)).delete().await() }
+            val failed = listFirebase().count { meta ->
+                val error = runCatching {
+                    gateway.storage!!.reference.child(storagePath(uid, meta.id)).delete().await()
+                }.exceptionOrNull()
+                // File yang memang sudah tidak ada dianggap berhasil terhapus
+                error != null && (error as? StorageException)?.errorCode != StorageException.ERROR_OBJECT_NOT_FOUND
             }
+            check(failed == 0) { "$failed file backup gagal dihapus" }
         } else {
             simDir.deleteRecursively()
         }
